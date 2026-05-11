@@ -21,33 +21,46 @@ from TranscriptGenerator.speaker_profile import SpeakerProfile
 # ---------------------------------------------------------------------------
 
 def _find_schema_path() -> Path:
-    """Locate ScriptSchemaV9.json by searching upward from the test file."""
+    """Locate ScriptSchemaV9.json by searching upward from the test file.
+
+    Searches parent directories for Schema/ScriptSchemaV9.json, checking
+    both direct children and grandchildren (for multi-root workspace layouts
+    like ScriptBuddy/scriptbuddy-tts/Schema/).
+    """
     # Direct sibling of the TranscriptGenerator package
     candidate = Path(__file__).resolve().parents[2] / "Schema" / "ScriptSchemaV9.json"
     if candidate.exists():
         return candidate
-    # Multi-root workspace: Schema may be in a sibling workspace root
-    kiro_root = Path(__file__).resolve().parents[2]
-    for p in kiro_root.rglob("ScriptSchemaV9.json"):
-        return p
-    # Search parent directories for any Schema/ScriptSchemaV9.json
+
+    # Walk up parent directories and check immediate children + grandchildren
     current = Path(__file__).resolve().parent
     for _ in range(8):
         current = current.parent
         candidate = current / "Schema" / "ScriptSchemaV9.json"
         if candidate.exists():
             return candidate
-        # Also check subdirectories one level deep
-        for child in current.iterdir():
-            if child.is_dir():
+        # Check subdirectories up to 3 levels deep (non-recursive, explicit)
+        try:
+            for child in current.iterdir():
+                if not child.is_dir() or child.name.startswith("."):
+                    continue
                 candidate = child / "Schema" / "ScriptSchemaV9.json"
                 if candidate.exists():
                     return candidate
                 for grandchild in child.iterdir():
-                    if grandchild.is_dir():
-                        candidate = grandchild / "Schema" / "ScriptSchemaV9.json"
+                    if not grandchild.is_dir() or grandchild.name.startswith("."):
+                        continue
+                    candidate = grandchild / "Schema" / "ScriptSchemaV9.json"
+                    if candidate.exists():
+                        return candidate
+                    for great_grandchild in grandchild.iterdir():
+                        if not great_grandchild.is_dir() or great_grandchild.name.startswith("."):
+                            continue
+                        candidate = great_grandchild / "Schema" / "ScriptSchemaV9.json"
                         if candidate.exists():
                             return candidate
+        except PermissionError:
+            continue
     raise FileNotFoundError("Cannot locate Schema/ScriptSchemaV9.json")
 
 

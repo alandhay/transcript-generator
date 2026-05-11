@@ -68,7 +68,7 @@ class SegmentMerger:
             else:
                 # Normal (non-overlapping) segment
                 if seg_words:
-                    text = " ".join(w.word for w in seg_words)
+                    text = " ".join(w.word.strip() for w in seg_words)
                     confidence = sum(w.confidence for w in seg_words) / len(seg_words)
                 else:
                     text = ""
@@ -128,7 +128,7 @@ class SegmentMerger:
         speakers = overlap_region.speakers
         if len(speakers) < 2:
             # Degenerate case: not enough speakers for a real overlap
-            text = " ".join(w.word for w in seg_words)
+            text = " ".join(w.word.strip() for w in seg_words)
             confidence = (
                 sum(w.confidence for w in seg_words) / len(seg_words)
                 if seg_words
@@ -146,7 +146,7 @@ class SegmentMerger:
             ]
 
         # Build one LineSegment per speaker in the overlap
-        text = " ".join(w.word for w in seg_words)
+        text = " ".join(w.word.strip() for w in seg_words)
         confidence = (
             sum(w.confidence for w in seg_words) / len(seg_words)
             if seg_words

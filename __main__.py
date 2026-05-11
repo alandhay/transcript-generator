@@ -77,6 +77,18 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default="audio-renders/samples",
         help="Base directory for audio-renders ecosystem output (default: audio-renders/samples)",
     )
+    parser.add_argument(
+        "--input-file",
+        type=str,
+        default=None,
+        help="Path to a pre-recorded WAV file to process instead of capturing from microphone",
+    )
+    parser.add_argument(
+        "--model-size",
+        type=str,
+        default="large-v3",
+        help="Whisper model size: tiny, base, small, medium, large-v3 (default: large-v3)",
+    )
     return parser
 
 
@@ -147,7 +159,7 @@ def _find_schema_path() -> str | None:
 
     Searches relative to the workspace: looks for Schema/ScriptSchemaV9.json
     starting from the TranscriptGenerator package directory and walking up
-    through parent directories.
+    through parent directories, checking subdirectories up to 3 levels deep.
     """
     search_roots = [
         Path(__file__).resolve().parent,  # TranscriptGenerator/
@@ -161,6 +173,22 @@ def _find_schema_path() -> str | None:
             candidate = current / "Schema" / "ScriptSchemaV9.json"
             if candidate.is_file():
                 return str(candidate)
+            # Check subdirectories up to 3 levels deep
+            try:
+                for child in current.iterdir():
+                    if not child.is_dir() or child.name.startswith("."):
+                        continue
+                    candidate = child / "Schema" / "ScriptSchemaV9.json"
+                    if candidate.is_file():
+                        return str(candidate)
+                    for grandchild in child.iterdir():
+                        if not grandchild.is_dir() or grandchild.name.startswith("."):
+                            continue
+                        candidate = grandchild / "Schema" / "ScriptSchemaV9.json"
+                        if candidate.is_file():
+                            return str(candidate)
+            except PermissionError:
+                pass
             parent = current.parent
             if parent == current:
                 break  # reached filesystem root
@@ -248,40 +276,106 @@ def main(argv: list[str] | None = None) -> None:
     event_bus.subscribe(SilenceProgressEvent, _on_silence_progress)
     event_bus.subscribe(SessionTerminatedEvent, _on_session_terminated)
 
-    # ---- Start audio capture (blocks until silence threshold terminates) ----
-    print("Starting audio capture…", file=sys.stderr)
-    try:
-        capture = AudioCaptureModule(config, event_bus)
-        capture.start()
-    except AudioDeviceError as exc:
-        print(f"Audio device error: {exc}", file=sys.stderr)
-        sys.exit(1)
+    # ---- Acquire audio (from file or microphone) ----
+    if args.input_file:
+        # File-based input mode: load a pre-recorded WAV
+        wav_path = args.input_file
+        if not os.path.isfile(wav_path):
+            print(f"Input file not found: {wav_path}", file=sys.stderr)
+            sys.exit(1)
 
-    # Wait for the capture to finish (silence threshold or manual stop).
-    # The AudioCaptureModule's silence monitor will call stop() automatically.
-    # We poll is_active to block the main thread.
-    import time
+        print(f"Loading audio from {wav_path}…", file=sys.stderr)
+        try:
+            import soundfile as sf
 
-    while capture.is_active:
-        time.sleep(0.1)
+            audio_data, file_sr = sf.read(wav_path, dtype="float32")
+        except ImportError:
+            # Fallback to wave module (PCM only)
+            import wave as _wave
 
-    # ---- Get full audio ----
-    full_audio = capture.get_full_audio()
-    if full_audio.size == 0:
-        print("No audio captured — exiting.", file=sys.stderr)
-        sys.exit(1)
+            with _wave.open(wav_path, "rb") as wf:
+                n_channels = wf.getnchannels()
+                sampwidth = wf.getsampwidth()
+                file_sr = wf.getframerate()
+                n_frames = wf.getnframes()
+                raw_bytes = wf.readframes(n_frames)
 
-    # ---- Save WAV file for audio slicer ----
-    wav_dir = tempfile.mkdtemp(prefix="transcript_")
-    wav_path = os.path.join(wav_dir, "session.wav")
-    capture.save_wav(wav_path)
-    print(f"Session audio saved to {wav_path}", file=sys.stderr)
+            if sampwidth == 2:
+                audio_data = np.frombuffer(raw_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+            elif sampwidth == 4:
+                audio_data = np.frombuffer(raw_bytes, dtype=np.int32).astype(np.float32) / 2147483648.0
+            else:
+                print(f"Unsupported bit depth: {sampwidth * 8}-bit", file=sys.stderr)
+                sys.exit(1)
+
+            if n_channels > 1:
+                audio_data = audio_data.reshape(-1, n_channels)
+
+        # Convert to mono if multi-channel
+        if audio_data.ndim > 1:
+            audio_data = audio_data[:, 0]
+
+        full_audio = audio_data.astype(np.float32)
+
+        # Resample to config.sample_rate if needed
+        if file_sr != config.sample_rate:
+            print(
+                f"Resampling from {file_sr}Hz to {config.sample_rate}Hz…",
+                file=sys.stderr,
+            )
+            from scipy.signal import resample
+
+            num_samples = int(len(full_audio) * config.sample_rate / file_sr)
+            full_audio = resample(full_audio, num_samples).astype(np.float32)
+
+        duration_s = len(full_audio) / config.sample_rate
+        print(
+            f"Loaded {duration_s:.1f}s of audio ({config.sample_rate}Hz mono).",
+            file=sys.stderr,
+        )
+
+        # Save as 16kHz 16-bit WAV for the audio slicer
+        wav_dir = tempfile.mkdtemp(prefix="transcript_")
+        wav_path = os.path.join(wav_dir, "session.wav")
+        int16_audio = np.clip(full_audio * 32767, -32768, 32767).astype(np.int16)
+        import wave as _wave
+
+        with _wave.open(wav_path, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(config.sample_rate)
+            wf.writeframes(int16_audio.tobytes())
+        print(f"Converted WAV saved to {wav_path}", file=sys.stderr)
+    else:
+        # Live microphone capture mode
+        print("Starting audio capture…", file=sys.stderr)
+        try:
+            capture = AudioCaptureModule(config, event_bus)
+            capture.start()
+        except AudioDeviceError as exc:
+            print(f"Audio device error: {exc}", file=sys.stderr)
+            sys.exit(1)
+
+        # Wait for the capture to finish (silence threshold or manual stop).
+        import time
+
+        while capture.is_active:
+            time.sleep(0.1)
+
+        full_audio = capture.get_full_audio()
+        if full_audio.size == 0:
+            print("No audio captured — exiting.", file=sys.stderr)
+            sys.exit(1)
+
+        wav_path = os.path.join(tempfile.mkdtemp(prefix="transcript_"), "session.wav")
+        capture.save_wav(wav_path)
+        print(f"Session audio saved to {wav_path}", file=sys.stderr)
 
     # ---- Transcription ----
     print("Transcribing audio…", file=sys.stderr)
     try:
         transcription_engine = TranscriptionEngine(
-            model_size="large-v3",
+            model_size=args.model_size,
             language=config.language_hint,
         )
         words = transcription_engine.transcribe(full_audio)

@@ -25,3 +25,8 @@ Thumbs.db
 
 # Kiro
 .kiro/
+
+# Test artifacts
+test_*.wav
+test_*_output.json
+audio-renders/
